@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	sampleRateHz = uint32(2_048_000)
-	chartBins    = 1024
-	chartRateHz  = 20
+	sampleRateHz      = uint32(2_048_000)
+	chartBins         = 1024
+	chartRateHz       = 20
+	captureDurationMs = 80
 )
 
 func main() {
@@ -84,8 +85,10 @@ func run() (retErr error) {
 	}
 
 	hub := newEnvelopeHub(uint32(*freqHz), actualRate)
+	currentFrequencyHz := uint32(*freqHz)
 	tuneRequests := make(chan tuneRequest)
-	server, err := startWebServer(*listenAddr, hub, tuneRequests)
+	captureRequests := make(chan captureRequest)
+	server, err := startWebServer(*listenAddr, hub, tuneRequests, captureRequests)
 	if err != nil {
 		return err
 	}
@@ -101,8 +104,13 @@ func run() (retErr error) {
 	if err != nil {
 		return err
 	}
+	videoDecoder := NewPALDecoder(actualRate)
+	captureBuffer := newEnvelopeCaptureBuffer(int(actualRate) * captureDurationMs / 1000)
 	batch := newEnvelopeBatch(chartBins, bucketWidth)
 	settleSamples := 0
+	diagnosticTicker := time.NewTicker(time.Second)
+	defer diagnosticTicker.Stop()
+	lastDiagnosticSampleCount := int64(0)
 
 	fmt.Printf("Приём: %d Hz, %d samples/s; интерфейс: http://%s/\n",
 		*freqHz, actualRate, *listenAddr)
@@ -113,14 +121,72 @@ func run() (retErr error) {
 			return nil
 		case err := <-server.Errors:
 			return fmt.Errorf("веб-сервер: %w", err)
+		case req := <-captureRequests:
+			samples, firstSample := captureBuffer.Snapshot()
+			result := captureMessage{
+				Type:         "capture",
+				SampleRateHz: actualRate,
+				FrequencyHz:  currentFrequencyHz,
+				FirstSample:  firstSample,
+				Threshold:    videoDecoder.CurrentThreshold(),
+				Samples:      samples,
+			}
+			if len(samples) == 0 {
+				result.Type = "captureResult"
+				result.Error = "Пока нет данных для захвата"
+			}
+			req.response <- result
+		case <-diagnosticTicker.C:
+			diagnostic := videoDecoder.TakeDiagnostics()
+			samplesPerSecond := diagnostic.Samples - lastDiagnosticSampleCount
+			if samplesPerSecond < 0 {
+				samplesPerSecond = diagnostic.Samples
+			}
+			lastDiagnosticSampleCount = diagnostic.Samples
+			log.Printf(
+				"PAL diag: input=%d samp/s level=%.4f..%.4f threshold=%.4f last=%.4f; pulses=%d H=%d broad=%d eq=%d short<1.5us=%d gap8-18us=%d wide>34us=%d (last=%.2f max=%.2f us); H width=%.2f interval=%.2f us accepted=%d rejected=%d half-intervals=%d locked=%t; broad width=%.2f interval=%.2f us; eq width=%.2f interval=%.2f us half-intervals=%d field events=%d locked=%t",
+				samplesPerSecond,
+				diagnostic.LowLevel,
+				diagnostic.HighLevel,
+				diagnostic.Threshold,
+				diagnostic.LastValue,
+				diagnostic.Pulses,
+				diagnostic.LineCandidates,
+				diagnostic.BroadCandidates,
+				diagnostic.EqualizingCandidates,
+				diagnostic.VeryShortPulses,
+				diagnostic.GapWidthPulses,
+				diagnostic.OverwidePulses,
+				diagnostic.LastOtherWidthUs,
+				diagnostic.MaxOtherWidthUs,
+				diagnostic.LastLineWidthUs,
+				diagnostic.LastLineIntervalUs,
+				diagnostic.AcceptedLines,
+				diagnostic.RejectedLineTimes,
+				diagnostic.HalfLineIntervals,
+				diagnostic.LineLocked,
+				diagnostic.LastBroadWidthUs,
+				diagnostic.LastBroadIntervalUs,
+				diagnostic.LastEqualizingWidthUs,
+				diagnostic.LastEqualizingIntervalUs,
+				diagnostic.EqualizingHalfIntervals,
+				diagnostic.FieldSyncEvents,
+				diagnostic.FieldLocked,
+			)
 		case req := <-tuneRequests:
 			err := setCenterFrequency(dev, req.frequencyHz)
 			if err == nil {
+				currentFrequencyHz = uint32(req.frequencyHz)
 				hub.setFrequency(req.frequencyHz)
 				filter.Reset()
+				videoDecoder.Reset()
+				captureBuffer.Reset()
 				batch.Reset()
 				settleSamples = int(actualRate) / 10
 				drainIQ(iqStream)
+				if err := hub.publishSync(videoDecoder.SyncStatus()); err != nil {
+					return err
+				}
 			}
 			req.response <- err
 		case iq, ok := <-iqStream:
@@ -148,9 +214,18 @@ func run() (retErr error) {
 			if err := filter.Process(iq, envelope); err != nil {
 				return err
 			}
+			captureBuffer.Add(envelope)
+			for _, frame := range videoDecoder.Process(envelope) {
+				if err := hub.publishVideoFrame(frame, palWidth, palFrameHeight); err != nil {
+					return err
+				}
+			}
 			for _, value := range envelope {
 				if batch.Add(value) {
 					if err := hub.publishSamples(batch.Values()); err != nil {
+						return err
+					}
+					if err := hub.publishSync(videoDecoder.SyncStatus()); err != nil {
 						return err
 					}
 					batch.Reset()
