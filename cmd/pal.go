@@ -520,8 +520,13 @@ func (d *PALDecoder) captureSample(index int64, value float64) []byte {
 		right := min(left+1, last)
 		fraction := position - float64(left)
 		level := float64(line.pixels[left])*(1-fraction) + float64(line.pixels[right])*fraction
+		// luma := (blank - level) / (blank - white)
+		// luma = math.Max(0, math.Min(1, luma))
+		// dst[x] = uint8(math.Round(luma * 255))
 		luma := (blank - level) / (blank - white)
 		luma = math.Max(0, math.Min(1, luma))
+		// Enhance mid-tones with a gamma-like curve
+		luma = math.Pow(luma, 0.8)
 		dst[x] = uint8(math.Round(luma * 255))
 	}
 
