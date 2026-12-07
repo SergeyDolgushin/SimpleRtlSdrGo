@@ -301,6 +301,7 @@ const pageHTML = `<!doctype html>
   });
   captureOffset.addEventListener('input', drawCapture);
   downloadCaptureButton.addEventListener('click', downloadCapture);
+
   window.addEventListener('resize', () => { draw(null); drawCapture(); });
   connect();
 })();

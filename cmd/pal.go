@@ -74,6 +74,7 @@ type PALDecoder struct {
 	lowLevel     float64
 	highLevel    float64
 	threshold    float64
+	hysteresis   float64 // hysteresis band around threshold
 	pulseActive  bool
 	pulseStart   int64
 	pulseSum     float64
@@ -108,6 +109,10 @@ type PALDecoder struct {
 	lastFieldSample int64
 	fieldLocked     bool
 
+	// EMA-smoothed pulse width for stable classification
+	emaPulseWidthUs float64
+	emaPulseAlpha   float64 // smoothing factor (0..1), higher = more responsive
+
 	windowPulses               uint64
 	windowLineCandidates       uint64
 	windowBroadCandidates      uint64
@@ -134,6 +139,7 @@ func NewPALDecoder(sampleRate uint32) *PALDecoder {
 		fieldParity:    -1,
 		fieldStartLine: -1,
 		frame:          make([]byte, palWidth*palFrameHeight),
+		emaPulseAlpha:  0.3,
 		currentLine: palLine{
 			pixels: make([]float32, int(math.Ceil(rate*palActiveWidthUs/1e6))+2),
 		},
@@ -174,6 +180,8 @@ func (d *PALDecoder) Reset() {
 	d.fieldReceived = [2]bool{}
 	d.lastFieldSample = 0
 	d.fieldLocked = false
+	d.emaPulseWidthUs = 0
+	d.emaPulseAlpha = 0.3
 	d.windowPulses = 0
 	d.windowLineCandidates = 0
 	d.windowBroadCandidates = 0
@@ -207,13 +215,13 @@ func (d *PALDecoder) Process(samples []float32) [][]byte {
 		d.lastValue = x
 		d.updateLevels(x)
 
-		if !d.pulseActive && x > d.threshold {
+		if !d.pulseActive && x > d.threshold+d.hysteresis {
 			d.pulseActive = true
 			d.pulseStart = d.samples
 			d.pulseSum = x
 			d.pulseSamples = 1
 		} else if d.pulseActive {
-			if x > d.threshold {
+			if x > d.threshold-d.hysteresis {
 				d.pulseSum += x
 				d.pulseSamples++
 			} else {
@@ -256,21 +264,35 @@ func (d *PALDecoder) updateLevels(x float64) {
 		return
 	}
 	d.threshold = d.lowLevel + palSyncThresholdFraction*(d.highLevel-d.lowLevel)
+	// Hysteresis band: ~3% of signal range prevents chatter on noisy edges
+	d.hysteresis = 0.03 * (d.highLevel - d.lowLevel)
 }
 
 func (d *PALDecoder) finishPulse(width, mean float64) []byte {
 	widthUs := width * 1e6 / d.sampleRate
 	d.windowPulses++
-	if widthUs >= palBroadMinUs && widthUs <= palBroadMaxUs {
+
+	// EMA-smooth pulse width for stable classification
+	if d.emaPulseWidthUs == 0 {
+		d.emaPulseWidthUs = widthUs
+	} else {
+		d.emaPulseWidthUs += d.emaPulseAlpha * (widthUs - d.emaPulseWidthUs)
+	}
+	clsWidth := d.emaPulseWidthUs
+	if clsWidth >= palBroadMinUs && clsWidth <= palBroadMaxUs {
 		d.windowBroadCandidates++
 		d.lastBroadWidthUs = widthUs
+		// Update EMA only for confirmed broad pulses
+		d.emaPulseWidthUs += d.emaPulseAlpha * (widthUs - d.emaPulseWidthUs)
 		return d.observeBroadPulse(float64(d.pulseStart))
 	}
-	if widthUs >= palLineMinUs && widthUs <= palLineMaxUs {
+	if clsWidth >= palLineMinUs && clsWidth <= palLineMaxUs {
 		d.windowLineCandidates++
 		d.lastLineWidthUs = widthUs
+		// Update EMA only for confirmed line pulses
+		d.emaPulseWidthUs += d.emaPulseAlpha * (widthUs - d.emaPulseWidthUs)
 		d.observeLinePulse(float64(d.pulseStart), mean)
-	} else if widthUs >= 1.5 && widthUs < palLineMinUs {
+	} else if clsWidth >= 1.5 && clsWidth < palLineMinUs {
 		d.windowEqualizingCandidates++
 		d.lastEqualizingWidthUs = widthUs
 		start := float64(d.pulseStart)
